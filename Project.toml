@@ -1,19 +1,20 @@
 name = "Liburing"
 uuid = "090a06d1-1bda-4c52-aa6a-b3bd5e020392"
+authors = ["gbaraldi"]
 version = "0.1.0"
-authors = ["Gabriel Baraldi <baraldigabriel@gmail.com> and contributors"]
 
 [deps]
 CEnum = "fa961155-64e5-5f13-b03f-caf6b980ea82"
 Liburing_jll = "6524598b-69a8-53ae-b017-622bece5ca95"
-
-[compat]
-CEnum = "0.5.0"
-Liburing_jll = "2.8.0"
-julia = "1.10"
 
 [extras]
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
 test = ["Test"]
+
+[compat]
+CEnum = "0.5"
+Liburing_jll = "2.8.0"
+julia = "1.10"
+

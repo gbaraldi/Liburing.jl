@@ -1,224 +1,227 @@
 using Liburing
 using Test
-using Libdl
+
+const DEFAULT_TIMEOUT = 5.0
+
+function with_timeout(f::Function, timeout::Float64=DEFAULT_TIMEOUT)
+    result_ch = Channel{Any}(1)
+    task = Threads.@spawn begin
+        try
+            put!(result_ch, (:ok, f()))
+        catch e
+            put!(result_ch, (:error, e, catch_backtrace()))
+        end
+    end
+    
+    timer = Timer(timeout)
+    @async begin
+        wait(timer)
+        isready(result_ch) || put!(result_ch, (:timeout,))
+    end
+    
+    status, args... = take!(result_ch)
+    close(timer)
+    
+    if status === :timeout
+        error("Test timed out after $(timeout) seconds")
+    elseif status === :error
+        throw(args[1])
+    end
+    args[1]
+end
+
+macro timeout(timeout_secs, expr)
+    quote
+        with_timeout($timeout_secs) do
+            $(esc(expr))
+        end
+    end
+end
 
 @testset "Liburing.jl" begin
-    @testset "Types" begin
-        # Test that basic types are available
-        @test io_uring_sqe isa Type
-        @test io_uring_cqe isa Type
-        @test io_uring_params isa Type
-        @test io_uring_op isa Type
-        @test io_uring_sqe_flags_bit isa Type
+    @testset "Low-level Types (via API)" begin
+        @test Liburing.API.io_uring_sqe isa Type
+        @test Liburing.API.io_uring_cqe isa Type
+        @test Liburing.API.io_uring_params isa Type
     end
     
-    @testset "Struct Creation" begin
-        # Test creating a CQE struct with default values
-        cqe = io_uring_cqe(0, 0, 0, C_NULL)
-        @test cqe isa io_uring_cqe
-        @test cqe.user_data == 0
-        @test cqe.res == 0
-        @test cqe.flags == 0
-        
-        # Test creating an SQE (it's a special opaque struct with 64-byte data)
-        sqe = io_uring_sqe(ntuple(_ -> UInt8(0), 64))
-        @test sqe isa io_uring_sqe
-        
-        # Test that params type exists (construction requires internal types)
-        @test io_uring_params isa Type
+    @testset "Ring Creation" begin
+        ring = Ring(8)
+        @test ring isa Ring
+        @test isopen(ring)
+        close(ring)
+        @test !isopen(ring)
     end
     
-    @testset "Enum Types" begin
-        # Test that enum types work
-        @test io_uring_op(0) isa io_uring_op
-        @test io_uring_op(1) isa io_uring_op
-        @test io_uring_op(2) isa io_uring_op
-        
-        # Test SQE flags enum
-        @test io_uring_sqe_flags_bit(0) isa io_uring_sqe_flags_bit
-        @test io_uring_sqe_flags_bit(1) isa io_uring_sqe_flags_bit
-        
-        # Test register op enum
-        @test io_uring_register_op(0) isa io_uring_register_op
-    end
-    
-    @testset "Library Loading" begin
-        # Test that the JLL package is available
-        @test Liburing_jll isa Module
-        
-        # Test that we can access the artifact directory
-        artifact_dir = Liburing_jll.artifact_dir
-        @test artifact_dir isa String
-        @test length(artifact_dir) > 0
-        @test isdir(artifact_dir)
-        
-        # Test that headers are available
-        include_dir = joinpath(artifact_dir, "include", "liburing")
-        @test isdir(include_dir)
-        @test isfile(joinpath(include_dir, "io_uring.h"))
-    end
-    
-    @testset "Struct Field Access" begin
-        # Test accessing CQE fields
-        cqe = io_uring_cqe(123, 456, 789, C_NULL)
-        @test cqe.user_data == 123
-        @test cqe.res == 456
-        @test cqe.flags == 789
-        
-        # Test that SQE has the expected structure (opaque, but we can check it exists)
-        sqe = io_uring_sqe(ntuple(_ -> UInt8(0), 64))
-        @test sqe isa io_uring_sqe
-        # SQE is opaque, so we can't directly access fields, but we can verify the type
-    end
-    
-    @testset "Type Information" begin
-        # Test that we can get information about types
-        @test fieldnames(io_uring_cqe) == (:user_data, :res, :flags, :big_cqe)
-        @test fieldnames(io_uring_params) == (:sq_entries, :cq_entries, :flags, :sq_thread_cpu, 
-                                               :sq_thread_idle, :features, :wq_fd, :resv, 
-                                               :sq_off, :cq_off)
+    @testset "NOP Operation" begin
+        @timeout 5.0 begin
+            ring = Ring(8)
+            try
+                sqe = get_sqe(ring)
+                @test sqe != C_NULL
+                prep_nop!(ring, sqe)
+                ctx = register!(ring.registry)
+                set_user_data!(ring, sqe, ctx.user_data)
+                @test submit!(ring) == 1
+                @test wait_for_completion!(ring, ctx) == 0
+                unregister!(ring.registry, ctx.user_data)
+            finally
+                close(ring)
+            end
+        end
     end
     
     @testset "File Operations" begin
-        # Test opening a file and writing to it using liburing
-        lib = dlopen(Liburing_jll.liburing_path)
-        @test lib != C_NULL
-        
-        # Define io_uring as an opaque type - we need to allocate space for it
-        # The io_uring struct is typically around 200-300 bytes, but we'll allocate more to be safe
-        ring_size = 512  # Allocate enough space for io_uring struct
-        ring_mem = Vector{UInt8}(undef, ring_size)
-        ring = pointer(ring_mem)
-        
-        # Initialize io_uring with queue depth of 8
-        # int io_uring_queue_init(unsigned entries, struct io_uring *ring, unsigned flags)
-        ret = ccall(
-            dlsym(lib, :io_uring_queue_init),
-            Cint,
-            (Cuint, Ptr{Cvoid}, Cuint),
-            Cuint(8),
-            ring,
-            Cuint(0)
-        )
-        
-        if ret == 0
-            @test ring != C_NULL
-            
-            # Create a temporary file
-            test_file = tempname()
-            
-            try
-                # Open file using standard open() first (simpler for testing)
-                # O_WRONLY = 1, O_CREAT = 64, O_TRUNC = 512
-                fd = ccall(:open, Cint, (Cstring, Cint, Cuint), test_file, 577, 0o644)
-                @test fd >= 0
-                
-                if fd >= 0
-                    try
-                        # Prepare data to write
-                        data = b"Hello from io_uring!\n"
-                        data_ptr = pointer(data)
-                        data_len = length(data)
-                        
-                        # Get a submission queue entry
-                        sqe = ccall(
-                            dlsym(lib, :io_uring_get_sqe),
-                            Ptr{io_uring_sqe},
-                            (Ptr{Cvoid},),
-                            ring
-                        )
-                        @test sqe != C_NULL
-                        
-                        if sqe != C_NULL
-                            # Prepare write operation
-                            # io_uring_prep_write(sqe, fd, buf, nbytes, offset)
-                            ccall(
-                                dlsym(lib, :io_uring_prep_write),
-                                Cvoid,
-                                (Ptr{io_uring_sqe}, Cint, Ptr{Cvoid}, Cuint, Culonglong),
-                                sqe,
-                                fd,
-                                data_ptr,
-                                Cuint(data_len),
-                                Culonglong(0)
-                            )
-                            
-                            # Set user data to identify this operation
-                            user_data = Ref{UInt64}(0x12345678)
-                            ccall(
-                                dlsym(lib, :io_uring_sqe_set_data),
-                                Cvoid,
-                                (Ptr{io_uring_sqe}, Ptr{Cvoid}),
-                                sqe,
-                                pointer_from_objref(user_data)
-                            )
-                            
-                            # Submit the operation
-                            ret = ccall(
-                                dlsym(lib, :io_uring_submit),
-                                Cint,
-                                (Ptr{Cvoid},),
-                                ring
-                            )
-                            @test ret >= 0
-                            
-                            if ret >= 0
-                                # Wait for completion
-                                cqe_ptr = Ref{Ptr{io_uring_cqe}}(C_NULL)
-                                ret = ccall(
-                                    dlsym(lib, :io_uring_wait_cqe),
-                                    Cint,
-                                    (Ptr{Cvoid}, Ptr{Ptr{io_uring_cqe}}),
-                                    ring,
-                                    cqe_ptr
-                                )
-                                @test ret == 0
-                                
-                                if ret == 0
-                                    cqe = unsafe_load(cqe_ptr[])
-                                    @test cqe.res >= 0  # res should be number of bytes written or error code
-                                    
-                                    # Mark completion as seen
-                                    ccall(
-                                        dlsym(lib, :io_uring_cqe_seen),
-                                        Cvoid,
-                                        (Ptr{Cvoid}, Ptr{io_uring_cqe}),
-                                        ring,
-                                        cqe_ptr[]
-                                    )
-                                    
-                                    # Verify file was written
-                                    if cqe.res > 0
-                                        written_data = read(test_file)
-                                        @test written_data == data
-                                        @test length(written_data) == data_len
-                                    end
-                                end
-                            end
-                        end
-                    finally
-                        # Close file
-                        ccall(:close, Cint, (Cint,), fd)
-                    end
-                end
-            finally
-                # Clean up test file
-                isfile(test_file) && rm(test_file)
-                
-                # Clean up io_uring (only if initialization succeeded)
-                if ret == 0
-                    ccall(
-                        dlsym(lib, :io_uring_queue_exit),
-                        Cvoid,
-                        (Ptr{Cvoid},),
-                        ring
-                    )
+        @testset "Write and Read" begin
+            @timeout 10.0 begin
+                ring = Ring(8)
+                test_file = tempname()
+                try
+                    f = open(ring, test_file; write=true, create=true)
+                    @test isopen(f)
+                    data = "Hello from io_uring!\n"
+                    @test write(f, data) == length(data)
+                    close(f)
+                    @test !isopen(f)
+                    
+                    f2 = open(ring, test_file; read=true)
+                    @test String(read(f2, 100)) == data
+                    close(f2)
+                finally
+                    rm(test_file, force=true)
+                    close(ring)
                 end
             end
-        else
-            @warn "io_uring_queue_init failed, skipping file operations test"
         end
         
-        dlclose(lib)
+        @testset "Positioned I/O" begin
+            @timeout 10.0 begin
+                ring = Ring(8)
+                test_file = tempname()
+                try
+                    f = open(ring, test_file; read=true, write=true, create=true)
+                    pwrite(f, Vector{UInt8}("AAAA"), 0)
+                    pwrite(f, Vector{UInt8}("BBBB"), 4)
+                    pwrite(f, Vector{UInt8}("CCCC"), 8)
+                    @test String(pread(f, 4, 0)) == "AAAA"
+                    @test String(pread(f, 4, 4)) == "BBBB"
+                    @test String(pread(f, 4, 8)) == "CCCC"
+                    close(f)
+                finally
+                    rm(test_file, force=true)
+                    close(ring)
+                end
+            end
+        end
+        
+        @testset "Sequential I/O" begin
+            @timeout 10.0 begin
+                ring = Ring(8)
+                test_file = tempname()
+                try
+                    f = open(ring, test_file; read=true, write=true, create=true)
+                    write(f, "Line 1\n")
+                    write(f, "Line 2\n")
+                    write(f, "Line 3\n")
+                    @test position(f) == 21
+                    seek(f, 0)
+                    @test String(read(f, 100)) == "Line 1\nLine 2\nLine 3\n"
+                    close(f)
+                finally
+                    rm(test_file, force=true)
+                    close(ring)
+                end
+            end
+        end
+        
+        @testset "File Size" begin
+            @timeout 10.0 begin
+                ring = Ring(8)
+                test_file = tempname()
+                try
+                    f = open(ring, test_file; read=true, write=true, create=true)
+                    write(f, "0123456789")
+                    @test filesize(f) == 10
+                    seek(f, 5)
+                    @test String(read(f, 10)) == "56789"
+                    close(f)
+                finally
+                    rm(test_file, force=true)
+                    close(ring)
+                end
+            end
+        end
+    end
+    
+    @testset "Buffer Management" begin
+        buf = PinnedBuffer(100)
+        @test length(buf) == 100
+        acquire!(buf)
+        @test is_in_use(buf)
+        release!(buf)
+        release!(buf)
+        @test !is_in_use(buf)
+    end
+    
+    @testset "Operation Registry" begin
+        registry = OperationRegistry()
+        ctx1 = register!(registry)
+        ctx2 = register!(registry)
+        @test ctx1.user_data != ctx2.user_data
+        @test !is_completed(ctx1)
+        complete!(ctx1, Int32(42))
+        @test is_completed(ctx1)
+        @test ctx1.result == 42
+        unregister!(registry, ctx1.user_data)
+        unregister!(registry, ctx2.user_data)
+    end
+    
+    @testset "Multiple Operations" begin
+        @timeout 10.0 begin
+            ring = Ring(16)
+            test_file = tempname()
+            try
+                Base.write(test_file, "AAAABBBBCCCCDDDD")
+                f = open(ring, test_file; read=true)
+                
+                bufs = [PinnedBuffer(4) for _ in 1:4]
+                ctxs = OperationContext[]
+                
+                for (i, buf) in enumerate(bufs)
+                    sqe = get_sqe(ring)
+                    ctx = register!(ring.registry, buf)
+                    push!(ctxs, ctx)
+                    prep_read!(ring, sqe, f.fd, pointer(buf), 4, (i-1)*4)
+                    set_user_data!(ring, sqe, ctx.user_data)
+                end
+                
+                @test submit!(ring) == 4
+                
+                for ctx in ctxs
+                    @test wait_for_completion!(ring, ctx) == 4
+                    unregister!(ring.registry, ctx.user_data)
+                end
+                
+                @test String(bufs[1].data) == "AAAA"
+                @test String(bufs[2].data) == "BBBB"
+                @test String(bufs[3].data) == "CCCC"
+                @test String(bufs[4].data) == "DDDD"
+                
+                close(f)
+            finally
+                rm(test_file, force=true)
+                close(ring)
+            end
+        end
+    end
+    
+    @testset "Error Handling" begin
+        ring = Ring(8)
+        try
+            @test_throws IOError open(ring, "/nonexistent/path/file.txt"; read=true)
+        finally
+            close(ring)
+        end
     end
 end
+

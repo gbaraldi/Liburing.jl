@@ -5,13 +5,3 @@ module_name = "LiburingBindings"
 jll_pkg_name = "Liburing_jll"
 export_symbol_prefixes = ["io_uring"]
 
-[output]
-# Common options for output formatting
-strip_prefix = "io_uring_"
-strip_suffix = ""
-use_global_namespace = false
-
-[rewriter]
-# Options for code rewriting/customization
-# Can be extended later if needed
-
